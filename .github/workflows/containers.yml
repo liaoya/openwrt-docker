@@ -1,9 +1,19 @@
 name: Build and push containers
 run-name: ${{ inputs.ref }} ${{ inputs.target }}
 
+env:
+  FILE_HOST: https://mirror-03.infra.openwrt.org
+  # The login user is not the image namespace, e.g. Quay.io robot accounts
+  DOCKER_NAMESPACE: ${{ secrets.DOCKER_USER != '' && secrets.DOCKER_TOKEN != '' && (vars.DOCKER_NAMESPACE || github.repository_owner) || '' }}
+  QUAY_NAMESPACE: ${{ secrets.QUAY_USER != '' && secrets.QUAY_TOKEN != '' && (vars.QUAY_NAMESPACE || github.repository_owner) || '' }}
+
 on:
   # push:
   pull_request:
+  schedule:
+    # Rebuild the branch containers weekly so they do not drift away
+    # from the published feeds; see the dispatch job below.
+    - cron: "30 2 * * 1"
   workflow_dispatch:
     inputs:
       ref:
@@ -20,10 +30,30 @@ on:
         description: "Prefix for the image name (add '-' at the end)"
         required: false
 
+permissions: {}
+
 jobs:
+  dispatch-scheduled-rebuilds:
+    name: Dispatch scheduled rebuilds
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    permissions:
+      actions: write
+    steps:
+      - name: Trigger a run for each maintained branch
+        run: |
+          for ref in main openwrt-24.10 openwrt-25.12; do
+            gh workflow run containers.yml --repo "$GITHUB_REPOSITORY" -f ref="$ref"
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   generate_matrix:
     name: Set matrix
     runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    permissions:
+      contents: read
 
     outputs:
       imagebuilders: ${{ steps.find_targets.outputs.imagebuilders }}
@@ -64,7 +94,7 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: openwrt/openwrt
           ref: ${{ env.REF}}
@@ -114,21 +144,28 @@ jobs:
           echo -e "\n---- rootfs ----\n"
           echo "rootfs=$JSON_ROOTFS" >> "$GITHUB_OUTPUT"
 
-          # sdks
+          # sdks - one per target, first target per arch also gets the arch tag
+          declare -A ARCH_SEEN
           JSON='['
           FIRST=1
 
           while read -r line;
           do
-            ARCH=$(echo "$line" | cut -d " " -f 1)
-            [ -z "$TARGET_FILTER" ] && TARGET=$(echo "$line" | cut -d " " -f 2) || TARGET="$TARGET_FILTER"
-            TARGETS=$(echo "$line" | cut -d " " -f 2- | sed -e 's/ /\\n/g')
+            TARGET=$(echo "$line" | cut -d " " -f 1)
+            ARCH=$(echo "$line" | cut -d " " -f 2)
+            TARGET_TAG="${TARGET//\//-}"
+
+            TAGS="$TARGET_TAG"
+            if [ -z "${ARCH_SEEN[$ARCH]+x}" ]; then
+              TAGS="$TARGET_TAG\n$ARCH"
+              ARCH_SEEN[$ARCH]=1
+            fi
 
             [[ $FIRST -ne 1 ]] && JSON="$JSON"','
             FIRST=0
 
-            JSON="$JSON"'{"arch":"'"$ARCH"'","target":"'"$TARGET"'","tags":"'"$ARCH"'\n'"$TARGETS"'"}'
-          done <<< $(perl ./scripts/dump-target-info.pl architectures 2>/dev/null | ([[ -n "$TARGET_FILTER" ]] && grep -w "$TARGET_FILTER" || cat))
+            JSON="$JSON"'{"target":"'"$TARGET"'","tags":"'"$TAGS"'"}'
+          done <<< $(perl ./scripts/dump-target-info.pl targets 2>/dev/null | ([[ -n "$TARGET_FILTER" ]] && grep -w "$TARGET_FILTER" || cat))
 
           JSON='{"include":'"$JSON"']}'
           echo -e "\n---- sdks ----\n"
@@ -148,6 +185,9 @@ jobs:
     name: ImageBuilder
     runs-on: ubuntu-latest
     needs: generate_matrix
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: False
       matrix: ${{fromJson(needs.generate_matrix.outputs.imagebuilders)}}
@@ -155,22 +195,22 @@ jobs:
     steps:
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.DOCKER_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
       - name: Login to Quay.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.QUAY_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USER }}
@@ -178,12 +218,12 @@ jobs:
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/imagebuilder
-            docker.io/openwrt/imagebuilder
-            quay.io/openwrt/imagebuilder
+            ghcr.io/${{ github.repository_owner }}/imagebuilder
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/imagebuilder', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/imagebuilder', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -196,7 +236,7 @@ jobs:
 
       - name: Build
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           no-cache: true
           push: false
@@ -220,18 +260,14 @@ jobs:
 
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          no-cache: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            DOWNLOAD_FILE=imagebuilder-.*x86_64.tar.[xz|zst]
-            VERSION_PATH=${{ needs.generate_matrix.outputs.version_path }}
-            TARGET=${{ matrix.target }}
-            FILE_HOST=${{ needs.generate_matrix.outputs.file_host }}
-            RUN_SETUP=${{ needs.generate_matrix.outputs.run_setup }}
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker tag "$IMAGE_ID" "$tag"
+            docker push "$tag"
+          done
 
       - name: Cleanup Docker containers
         run: docker system prune -f
@@ -240,6 +276,9 @@ jobs:
     name: SDK
     runs-on: ubuntu-latest
     needs: generate_matrix
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: False
       matrix: ${{fromJson(needs.generate_matrix.outputs.sdks)}}
@@ -247,22 +286,22 @@ jobs:
     steps:
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.DOCKER_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
       - name: Login to Quay.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.QUAY_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USER }}
@@ -270,12 +309,12 @@ jobs:
 
       - name: Docker meta (tag or branch)
         id: meta_ref
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/sdk
-            docker.io/openwrt/sdk
-            quay.io/openwrt/sdk
+            ghcr.io/${{ github.repository_owner }}/sdk
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/sdk', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/sdk', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -284,12 +323,12 @@ jobs:
 
       - name: Docker meta (version)
         id: meta_version
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/sdk
-            docker.io/openwrt/sdk
-            quay.io/openwrt/sdk
+            ghcr.io/${{ github.repository_owner }}/sdk
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/sdk', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/sdk', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -299,12 +338,12 @@ jobs:
       - name: Docker meta (master)
         if: needs.generate_matrix.outputs.ref == 'main'
         id: meta_master
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/sdk
-            docker.io/openwrt/sdk
-            quay.io/openwrt/sdk
+            ghcr.io/${{ github.repository_owner }}/sdk
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/sdk', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/sdk', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -314,12 +353,12 @@ jobs:
       - name: Docker meta (target and arch)
         if: needs.generate_matrix.outputs.version == 'SNAPSHOT'
         id: meta_target_arch
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/sdk
-            docker.io/openwrt/sdk
-            quay.io/openwrt/sdk
+            ghcr.io/${{ github.repository_owner }}/sdk
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/sdk', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/sdk', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -328,17 +367,17 @@ jobs:
       - name: Docker meta (latest)
         if: needs.generate_matrix.outputs.version == 'SNAPSHOT' && matrix.target == 'x86/64'
         id: meta_latest
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/sdk
-            docker.io/openwrt/sdk
-            quay.io/openwrt/sdk
+            ghcr.io/${{ github.repository_owner }}/sdk
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/sdk', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/sdk', env.QUAY_NAMESPACE) || '' }}
           tags: latest
 
       - name: Build
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           no-cache: true
           push: false
@@ -372,23 +411,19 @@ jobs:
 
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          no-cache: true
-          tags: |
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          TAGS: |
             ${{ steps.meta_ref.outputs.tags }}
             ${{ steps.meta_version.outputs.tags }}
             ${{ steps.meta_master.outputs.tags }}
             ${{ steps.meta_target_arch.outputs.tags }}
             ${{ steps.meta_latest.outputs.tags }}
-          build-args: |
-            DOWNLOAD_FILE=sdk-.*.Linux-x86_64.tar.[xz|zst]
-            VERSION_PATH=${{ needs.generate_matrix.outputs.version_path }}
-            TARGET=${{ matrix.target }}
-            FILE_HOST=${{ needs.generate_matrix.outputs.file_host }}
-            RUN_SETUP=${{ needs.generate_matrix.outputs.run_setup }}
-          labels: ${{ steps.meta_ref.outputs.labels }}
+        run: |
+          for tag in $TAGS; do
+            docker tag "$IMAGE_ID" "$tag"
+            docker push "$tag"
+          done
 
       - name: Cleanup Docker containers
         run: docker system prune -f
@@ -397,6 +432,9 @@ jobs:
     name: RootFS
     runs-on: ubuntu-latest
     needs: generate_matrix
+    permissions:
+      contents: read
+      packages: write
     if: needs.generate_matrix.outputs.rootfs != '{"include":[]}'
     strategy:
       fail-fast: False
@@ -410,26 +448,26 @@ jobs:
           sudo update-binfmts --import
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to Docker.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.DOCKER_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
       - name: Login to Quay.io Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.QUAY_NAMESPACE != ''
+        uses: docker/login-action@v4
         with:
           registry: quay.io
           username: ${{ secrets.QUAY_USER }}
@@ -437,12 +475,12 @@ jobs:
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/openwrt/rootfs
-            docker.io/openwrt/rootfs
-            quay.io/openwrt/rootfs
+            ghcr.io/${{ github.repository_owner }}/rootfs
+            ${{ env.DOCKER_NAMESPACE != '' && format('docker.io/{0}/rootfs', env.DOCKER_NAMESPACE) || '' }}
+            ${{ env.QUAY_NAMESPACE != '' && format('quay.io/{0}/rootfs', env.QUAY_NAMESPACE) || '' }}
           flavor: |
             latest=false
             prefix=${{ github.event.inputs.prefix }}
@@ -460,21 +498,22 @@ jobs:
       - name: Generate build args
         id: build_args
         run: |
-          echo 'args<<EOF
-            DOWNLOAD_FILE=openwrt-.*-rootfs.tar.gz
+          TARGET='${{ matrix.target }}'
+          echo "args<<EOF
+            TARGET=$TARGET
+            DOWNLOAD_FILE=openwrt-.*${TARGET//\//-}-\(default-\)\?rootfs.tar.gz
             WORKDIR=/
             USER=root
             VERSION_PATH=${{ needs.generate_matrix.outputs.version_path }}
-            TARGET=${{ matrix.target }}
             BASE_IMAGE=scratch
             CMD=ash
             FILE_HOST=${{ needs.generate_matrix.outputs.file_host }}
             RUN_SETUP=${{ needs.generate_matrix.outputs.run_setup }}
-          EOF' >> $GITHUB_OUTPUT
+          EOF" >> $GITHUB_OUTPUT
 
       - name: Build
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           no-cache: true
           push: false
@@ -490,15 +529,14 @@ jobs:
 
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          no-cache: true
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          file: Dockerfile.rootfs
-          build-args: ${{ steps.build_args.outputs.args }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/${{ matrix.arch }}
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker tag "$IMAGE_ID" "$tag"
+            docker push "$tag"
+          done
 
       - name: Cleanup Docker containers
         run: docker system prune -f

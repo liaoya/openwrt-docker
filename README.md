@@ -8,11 +8,11 @@ This repository contains files to create OpenWrt containers. While mostly used
 for our CI you may use the scripts to build containers on your own.
 
 > [!WARNING]
-> Starting with the branch of OpenWrt 24.10 any snapshot (aka nightly) builds no
-> longer contain the actual binaries but instead a `setup.sh` script. The
+> Starting with the branch of OpenWrt 24.10 any snapshot (aka nightly), builds no
+> longer contain the actual binaries, but instead a `setup.sh` script. The
 > environment variables are set automatically per container to download the
-> correct archive containing the SDK/ImageBuilder/rootfs. This reduces
-> dramatically bandwidth and storage usage. Sorry for the inconvenience.
+> correct archive containing the SDK/ImageBuilder/rootfs. This dramatically
+> reduces bandwidth and storage usage. Sorry for the inconvenience.
 
 Available containers:
 
@@ -22,7 +22,7 @@ Available containers:
 
 All containers are mirrored to the following three registries under `openwrt` account:
 
-* docker.io ([sdk](https://hub.docker.com/r/openwrt/sdk) | [imagebuilder](https://hub.docker.com/r/openwrt/imagebuilder) | [rootfs](https://hub.docker.com/r/openwrt/rootfs))  `*` 
+* docker.io ([sdk](https://hub.docker.com/r/openwrt/sdk) | [imagebuilder](https://hub.docker.com/r/openwrt/imagebuilder) | [rootfs](https://hub.docker.com/r/openwrt/rootfs))  `*`
 * ghcr.io ([sdk](https://github.com/openwrt/docker-openwrt/pkgs/container/sdk) | [imagebuilder](https://github.com/openwrt/docker-openwrt/pkgs/container/imagebuilder) | [rootfs](https://github.com/openwrt/docker-openwrt/pkgs/container/rootfs))
 * quay.io ([sdk](https://quay.io/repository/openwrt/sdk) | [imagebuilder](https://quay.io/repository/openwrt/imagebuilder) | [rootfs](https://quay.io/repository/openwrt/rootfs))
 
@@ -43,13 +43,14 @@ via CI.
 ```shell
 docker run --rm -v "$(pwd)"/bin/:/builder/bin -it openwrt/sdk
 # inside the Docker container
+[ ! -d ./scripts ] && ./setup.sh
 ./scripts/feeds update packages
 make defconfig
 ./scripts/feeds install tmate
 make package/tmate/{clean,compile} -j$(nproc)
 ```
 
-Enjoy a local OpenWrt SDK container building the `tmate` package and put the
+Enjoy a local OpenWrt SDK container building the `tmate` package with the
 binary in hosts `./bin` folder.
 
 ### SDK Tags
@@ -73,14 +74,61 @@ via CI.
 
 ### ImageBuilder Example
 
+Built images will be stored in `bin`, and cached packages, that can be reused
+for other builds - in `dl`. Packages from differenet platforms/versions might
+have the same package names, but different checksums, which will cause
+errors during build, so working directories shouldn't be shared between
+different image builders.
+
+> If you're running on a SELinux-enabled system (e.g. RHEL), volumes must be
+> mounted with a `:z` flag:
+>
+> ```shell
+> --volume "$(pwd)"/bin/:/builder/bin:z
+> ```
+
+Using Docker:
+
 ```shell
-docker run --rm -v "$(pwd)"/bin/:/builder/bin -it openwrt/imagebuilder
-# inside the Docker container
-make image PROFILE=generic PACKAGES=tmate
+# NB: Replace these variables, according to your needs
+PLATFORM=ath79-generic
+VERSION=25.12.5
+PROFILE=tplink_archer-c7-v2
+PACKAGES="ath10k-firmware-qca988x kmod-ath10k kmod-usb-ledtrig-usbport kmod-usb-net-cdc-ether kmod-usb2 luci luci-ssl luci-app-sqm luci-app-attendedsysupgrade owut -ppp -ppp-mod-pppoe -luci-proto-ppp -ath10k-firmware-qca988x-ct -kmod-ath10k-ct"
+
+mkdir -p openwrt-${PLATFORM}-${VERSION}/{bin,dl}
+cd openwrt-${PLATFORM}-${VERSION}
+
+docker run --rm \
+  --volume "$(pwd)"/bin/:/builder/bin \
+  --volume "$(pwd)"/dl:/builder/dl \
+  openwrt/imagebuilder:${PLATFORM}-${VERSION} \
+  sh -c "
+    [ ! -d ./scripts ] && ./setup.sh;
+    make image PROFILE='${PROFILE}' PACKAGES='${PACKAGES}'
+  "
 ```
 
-Enjoy a local OpenWrt ImageBuilder container building an image for x86/64 and
-store the binary in hosts `./bin` folder.
+Using Podman we need to map user account to same UID within container using
+`--userns=keep-id`:
+
+```shell
+# Same variables as above
+
+podman run --rm \
+  --userns=keep-id \
+  --volume "$(pwd)"/bin/:/builder/bin \
+  --volume "$(pwd)"/dl:/builder/dl \
+  openwrt/imagebuilder:${PLATFORM}-${VERSION} \
+  sh -c "
+    [ ! -d ./scripts ] && ./setup.sh;
+    make image PROFILE='${PROFILE}' PACKAGES='${PACKAGES}'
+  "
+```
+
+Variables can be inlined to make these into one-liners.
+
+> For snapshots use `VERSION=SNAPSHOT`.
 
 ### ImageBuilder Tags
 
@@ -108,6 +156,7 @@ additional files for the rootfs should be added there before building.
 ```shell
 docker run --rm -it openwrt/rootfs
 # inside the Docker container
+[ ! -d ./scripts ] && ./setup.sh
 mkdir /var/lock/
 opkg update
 opkg install tmate
@@ -119,7 +168,7 @@ access. Once closed the container is removed.
 
 ### Rootfs Tags
 
-"|||armvirt/32|armvirt/64|malta/be|mvebu/cortexa9
+`|||armvirt/32|armvirt/64|malta/be|mvebu/cortexa9`
 
 * `x86/64` or `x86_64`
 * `x86/generic` or `i386_pentium4`
@@ -128,6 +177,17 @@ access. Once closed the container is removed.
 * `armvirt/64` or `aarch64_cortex-a53`
 * `malta/be` or `mips_24kc`
 * `mvebu/cortexa9` or `arm_cortex-a9_vfpv3-d16`
+
+## GitHub Actions CI & Registries
+
+The GitHub Actions workflow `.github/workflows/containers.yml` builds the containers and pushes them to `<registry>/<repository owner>/<image>`, so forks push to their own namespace.
+
+Pushing to ghcr.io works out of the box using GitHub's built-in `GITHUB_TOKEN`. To also push to Docker Hub or Quay.io, configure the following secrets under your repository's **Settings -> Secrets and variables -> Actions**. A registry without both its user and token is skipped.
+
+* `DOCKER_USER` and `DOCKER_TOKEN` - the Docker Hub user and its Personal Access Token.
+* `QUAY_USER` and `QUAY_TOKEN` - the Quay.io user or robot account (`org+name`) and its token. A robot account needs write permission on the existing `sdk`, `imagebuilder` and `rootfs` repositories.
+
+To push to a different namespace than the repository owner, set the `DOCKER_NAMESPACE` or `QUAY_NAMESPACE` variable. The login user needs push access to it.
 
 ## Build Your Own
 
@@ -146,7 +206,7 @@ If you wan to create your own container you can use the `Dockerfile`. You can se
 ```shell
 docker build \
     --build-arg TARGET=x86/64 \
-    --build-arg DOWNLOAD_FILE="imagebuilder-.*x86_64.tar.xz" \
+    --build-arg DOWNLOAD_FILE="imagebuilder-.*x86_64.tar.[xz|zst]" \
     --build-arg FILE_HOST=downloads.openwrt.org \
     --build-arg VERSION_PATH=snapshots \
     -t openwrt/x86_64 .
